@@ -1,0 +1,11 @@
+# Part of herdr-rex-setup (github.com/sergio-farfan/herdr-rex-setup).
+# Sergio Farfan, 2026-12-10. License: MIT, see LICENSE. A block to merge into your own config file.
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+model_reasoning_effort = "medium"
+
+[tui]
+status_line = ["project-name", "hostname", "model-with-reasoning", "context-used", "git-branch", "fast-mode", "task-progress"]
+status_line_use_colors = true
+status_line_provider = "default"

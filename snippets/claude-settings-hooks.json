@@ -1,0 +1,20 @@
+{
+  "statusLine": { "type": "command", "command": "~/.claude/statusline.sh", "padding": 2, "refreshInterval": 60 },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "~/.claude/hooks/subagent-track.sh", "timeout": 15 } ] },
+      { "hooks": [ { "type": "command", "command": "/bin/sh -c 'rex __internal session-start --agent claude 2>/dev/null || true'", "timeout": 5 } ] },
+      { "hooks": [ { "type": "command", "command": "~/.claude/hooks/osc7577-resume.py", "timeout": 15 } ] },
+      { "hooks": [ { "type": "command", "command": "'~/bin/rex/hooks/inbox-hook'", "timeout": 2592000, "asyncRewake": true } ] }
+    ],
+    "SessionEnd":    [ { "hooks": [ { "type": "command", "command": "~/.claude/hooks/subagent-track.sh", "timeout": 10 } ] } ],
+    "SubagentStart": [ { "hooks": [ { "type": "command", "command": "~/.claude/hooks/subagent-track.sh", "timeout": 5 } ] } ],
+    "SubagentStop":  [ { "hooks": [ { "type": "command", "command": "~/.claude/hooks/subagent-track.sh", "timeout": 5 } ] } ],
+    "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "~/.claude/hooks/herdr-children-hook.py", "timeout": 30 } ] } ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "~/.claude/hooks/herdr-children-hook.py", "timeout": 30 } ] },
+      { "hooks": [ { "type": "command", "command": "'~/bin/rex/hooks/inbox-hook'", "timeout": 2592000, "asyncRewake": true } ] }
+    ],
+    "PostToolUse": [ { "matcher": "WebFetch", "hooks": [ { "type": "command", "command": "~/.claude/hooks/webfetch-context7-fallback.sh", "timeout": 10 } ] } ]
+  }
+}

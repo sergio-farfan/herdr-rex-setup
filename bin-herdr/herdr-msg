@@ -1,0 +1,251 @@
+#!/usr/bin/env -S python3 -I
+# ==============================================================================
+#  Title        : Message the parent, a sibling or a child Herdr agent
+#  File         : herdr-msg
+#  Description  : How sandboxed helpers (Codex, OpenCode) talk through herdr-core.
+#                 Works out the caller from its own process tree (never from the
+#                 environment), allows only the caller's parent, a sibling (same
+#                 parent) or the caller's own child, only when that terminal runs
+#                 an agent program (never a shell), strips control characters,
+#                 refuses a leading ! or /, sends with hc send -- as the sender, and adds an
+#                 attribution line when the sender reports no agent status.
+#                 Codex runs it outside its sandbox by ~/.codex/rules/herdr.rules;
+#                 OpenCode by its herdr-helper / herdr-worker agents.
+#  Author       : Sergio Farfan <sergio.farfan@gmail.com>
+#  Version      : 1.5.0
+#  Created      : 2026-11-24
+#  Updated      : 2026-11-27
+#  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
+#  Runtime      : Python >= 3.9  |  hc (herdr-core)
+# ==============================================================================
+# Usage:
+#   herdr-msg <to> <message...>
+#     to = parent, a sibling's or child's name (t1kz-adv-claude, or adv-claude), or an address (t1m0)
+#   Plain text, at most 4000 characters; long content goes in a file and the message carries its path.
+# Exit: 0 sent, 1 refused or not delivered, 2 usage.
+# Change log: 1.5.0 2026-11-27 Windows: sender found from a Toolhelp process snapshot plus the MSYS (Git Bash)
+#             parent links instead of ps; a parent must be older than its child (pid reuse); no ps -E scope read
+#             on Windows; herdr-msg.cmd launcher for cmd and PowerShell. macOS and Linux paths unchanged.
+#             1.4.0 2026-11-24 adversarial review: refuses message lines that start like an attribution line or an
+#             hc tag (forgery); multi-line text kept on purpose (reports are multi-line; inside a pasted message only
+#             the first character could switch a prompt's mode, and that one is checked).
+#             1.3.1 2026-11-24 the sender's scope is passed when found but no longer required (hc tags by
+#             HC_TERMINAL_ID and agent status; live probe).
+#             1.3.0 2026-11-24 hc prints no <hc from> tag for a sender that reports no agent status (OpenCode),
+#             so herdr-msg then starts the message with "[agent message from <tN> <name> via herdr-msg]".
+#             1.2.0 2026-11-24 the sender's hc scope (HC_SCOPE, HC_TERMINAL_SOCKET) is read from its own terminal
+#             process, so hc tags the message <hc from=...>; refuses to send untagged (OpenCode's shell drops them).
+#             1.1.0 2026-11-24 review fixes: identity from the process tree, agent-program check instead
+#             of status, control characters stripped, leading ! or / refused, hc send --.
+import json
+import os
+import re
+import subprocess
+import sys
+
+AGENTS = {"claude-code", "claude", "codex", "opencode", "opencode-resumable", "codex-resumable", "pi"}
+MAX = 4000
+
+
+def die(msg, code=1):
+    print("herdr-msg: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def hc(*args):
+    return subprocess.run(["hc", *args], capture_output=True, text=True, timeout=60)
+
+
+def _win_ancestors():
+    # One Toolhelp snapshot of the whole process table (pid -> parent pid), then walk up from our parent.
+    # Windows reuses pids and keeps a dead parent's pid in the child's entry, so a step is accepted only
+    # when the parent process was created before the child: a reused pid belongs to a younger process.
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class PE32(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PE32)]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    parent_of = {}
+    try:
+        e = PE32()
+        e.dwSize = ctypes.sizeof(PE32)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            parent_of[e.th32ProcessID] = e.th32ParentProcessID
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+
+    def created(pid):
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            c, x, kt, ut = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(wintypes.HANDLE(h), ctypes.byref(c), ctypes.byref(x),
+                                       ctypes.byref(kt), ctypes.byref(ut)):
+                return None
+            return (c.dwHighDateTime << 32) | c.dwLowDateTime
+        finally:
+            k32.CloseHandle(h)
+
+    msys = None  # winpid -> parent's winpid, from the MSYS (Git Bash) process table, loaded on first need
+
+    def msys_parent(pid):
+        # Git Bash runs a program from a forked stub that exits, so the Windows parent of anything started
+        # from bash (including env -S in the shebang) is gone. MSYS keeps the real link: its ps lists each
+        # process's MSYS parent and Windows pid.
+        nonlocal msys
+        if msys is None:
+            msys = {}
+            try:
+                r = subprocess.run(["ps", "-l"], capture_output=True, text=True, timeout=10)
+                rows = [l.split() for l in r.stdout.splitlines()]
+                if rows and rows[0][:4] == ["PID", "PPID", "PGID", "WINPID"]:
+                    by_pid = {row[0]: row for row in rows[1:] if len(row) >= 4}
+                    for row in by_pid.values():
+                        par = by_pid.get(row[1])
+                        if par and row[3].isdigit() and par[3].isdigit():
+                            msys[int(row[3])] = int(par[3])
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return msys.get(pid)
+
+    def parent(child):
+        # MSYS link first: under Git Bash the Windows parent can be a live env.exe whose own parent is a
+        # dead fork stub, while MSYS still knows the bash that ran it. Native processes are not in the
+        # MSYS table, so they fall through to the Windows link.
+        m = msys_parent(child)
+        if m:
+            return m
+        p = parent_of.get(child)
+        if p and p > 4:
+            tc, tp = created(child), created(p)
+            if tc is not None and tp is not None and tp <= tc:
+                return p
+        return None  # Windows parent gone or pid reused: the chain ends here
+
+    out, seen = [], set()
+    pid = parent(os.getpid())
+    while pid and pid > 4 and pid not in seen:
+        seen.add(pid)
+        out.append(pid)
+        pid = parent(pid)
+    return out
+
+
+def ancestors():
+    if os.name == "nt":
+        return _win_ancestors()
+    out, pid, seen = [], os.getppid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        out.append(pid)
+        r = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True)
+        txt = r.stdout.strip()
+        if not txt.isdigit():
+            break
+        pid = int(txt)
+    return out
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__ or "usage: herdr-msg <to> <message...>", file=sys.stderr)
+        sys.exit(2)
+    to, raw = sys.argv[1], " ".join(sys.argv[2:])
+    if to.startswith("-"):
+        die("the target cannot start with -")
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(c for c in text if c in "\n\t" or (ord(c) >= 32 and not 127 <= ord(c) <= 159))
+    if not text.strip():
+        die("empty message")
+    if len(text) > MAX:
+        die("message is %d characters (max %d): write it to a file and send the path" % (len(text), MAX))
+    for line in text.split("\n"):
+        s = line.strip().lower()
+        if s.startswith("[agent message from") or s.startswith("<hc ") or s.startswith("</hc"):
+            die("a message line cannot look like an attribution line or an hc tag")
+    if text.lstrip()[0] in "!/":
+        die("a message cannot start with ! or / (shell and command prefixes in agent prompts)")
+
+    r = hc("ls", "--json")
+    if r.returncode != 0:
+        die("hc ls failed: " + r.stderr.strip())
+    terms = [t for t in json.loads(r.stdout)["terminals"] if t.get("state") == "live"]
+    anc = ancestors()
+    rank = {p: i for i, p in enumerate(anc)}
+    me_addr, me_pid, best = None, None, None
+    for t in terms:
+        if "/" in t["address"]:
+            continue  # terminals on other machines cannot be this process's ancestors
+        g = hc("get", t["address"], "--json")
+        if g.returncode != 0:
+            continue
+        try:
+            d = json.loads(g.stdout)
+        except ValueError:
+            continue
+        for p in (d.get("pid"), (d.get("foreground") or {}).get("pid")):
+            if isinstance(p, int) and p in rank and (best is None or rank[p] < best):
+                best, me_addr, me_pid = rank[p], t["address"], d.get("pid")
+    if not me_addr:
+        die("cannot tell who is sending: no hc terminal is among this process's ancestors")
+    by_addr = {t["address"]: t for t in terms}
+    by_name = {t["name"]: t for t in terms if t.get("name")}
+    me = by_addr[me_addr]
+    parent = me.get("parent")
+    if to == "parent":
+        tgt = by_addr.get(parent) if parent else None
+        if not tgt:
+            die("you have no live parent")
+    else:
+        tgt = by_addr.get(to) or by_name.get(to) or (by_name.get(parent + "-" + to) if parent else None)
+        if not tgt:
+            die("no live terminal named %s" % to)
+    if tgt["address"] == parent:
+        rel = "parent"
+    elif parent and tgt.get("parent") == parent and tgt["address"] != me_addr:
+        rel = "sibling"
+    elif tgt.get("parent") == me_addr:
+        rel = "child"
+    else:
+        die("%s is not your parent, a sibling or your child" % to)
+    if tgt.get("agent") not in AGENTS:
+        die("%s runs %s, not an agent program: messages go only to agents" % (to, tgt.get("agent")))
+    # hc tags a message with its sender only when the sender's scope is in the environment; a sandboxed shell
+    # may drop it, so take it from the sender's own terminal process (an ancestor of this one).
+    scope = {}
+    tp = me_pid
+    if tp and os.name != "nt":  # Windows has no ps -E; the scope comes only from the inherited environment
+        e = subprocess.run(["ps", "-E", "-ww", "-p", str(tp), "-o", "command="], capture_output=True, text=True).stdout
+        for key in ("HC_SCOPE", "HC_TERMINAL_SOCKET"):
+            found = re.findall(r"(?:^|\s)" + key + r"=(\S+)", e)
+            if found:
+                scope[key] = found[-1]
+    env = dict(os.environ, HC_TERMINAL_ID=me_addr, **scope)
+    if not me.get("status"):
+        # hc tags only senders that report an agent status; say who this is ourselves
+        text = "[agent message from %s %s via herdr-msg]\n%s" % (me_addr, me.get("name") or "-", text)
+    s = subprocess.run(["hc", "send", "--", tgt["address"], text], capture_output=True, text=True, env=env, timeout=120)
+    if s.returncode != 0:
+        die("hc send to %s failed: %s" % (tgt["address"], (s.stderr or s.stdout).strip()))
+    print("sent to %s (%s)" % (tgt["address"], rel))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "herdr-osc7577": {
+    "PreInvocation": [
+      { "type": "command", "command": "/Users/<user>/bin/herdr/osc7577/agy-hook.py", "timeout": 10 }
+    ]
+  }
+}

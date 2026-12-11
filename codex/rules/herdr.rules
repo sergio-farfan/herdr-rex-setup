@@ -1,0 +1,22 @@
+# ==============================================================================
+#  Title        : Codex rule: Herdr helper messaging
+#  File         : ~/.codex/rules/herdr.rules
+#  Description  : Lets Codex helpers run herdr-msg outside their sandbox to message
+#                 their parent, a sibling or a child agent. Nothing else is allowed.
+#  Author       : Sergio Farfan <sergio.farfan@gmail.com>
+#  Created      : 2026-11-24
+#  Updated      : 2026-12-10
+#  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
+#  Runtime      : Codex execpolicy (prefix_rule)
+# ==============================================================================
+# Herdr helper messaging (Sergio Farfan, 2026-11-24).
+# Lets Codex run ~/bin/herdr/herdr-msg outside its sandbox: the sandbox blocks hc's core lock, and
+# herdr-msg only sends a short message to the caller's parent, a sibling or its own child agent
+# (never a shell). Nothing else is allowed by this file. Remove the file to undo.
+prefix_rule(
+    pattern = [["/Users/<user>/bin/herdr/herdr-msg", "~/bin/herdr/herdr-msg"]],
+    decision = "allow",
+    justification = "Herdr helper messaging: herdr-msg sends only to the parent, a sibling or a child agent.",
+    match = [["/Users/<user>/bin/herdr/herdr-msg", "parent", "STATUS: done"], "~/bin/herdr/herdr-msg adv-claude 'see findings'"],
+    not_match = [["hc", "send", "t1", "x"], ["/Users/<user>/bin/herdr/herdr-agent", "codex", "x", "y"]],
+)

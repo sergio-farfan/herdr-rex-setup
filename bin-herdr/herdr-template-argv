@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# ==============================================================================
+#  Title        : hc template to argv, with model and effort overrides
+#  File         : herdr-template-argv
+#  Description  : Prints an hc template's command as NUL-separated argv with
+#                 --model / --effort replaced (or added), then "--" and the
+#                 template body followed by the task (the prompt). Lets
+#                 herdr-agent run a template on a model the template doesn't name.
+#  Author       : Sergio Farfan <sergio.farfan@gmail.com>
+#  Version      : 1.0.0
+#  Created      : 2026-11-13
+#  Updated      : 2026-11-13
+#  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
+#  Runtime      : Python >= 3.9
+# ==============================================================================
+# Usage: herdr-template-argv <template.md> <model|""> <effort|""> <task>
+# Exit: 0 printed, 2 usage or a malformed template.
+import re
+import shlex
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) != 5:
+        print('usage: herdr-template-argv <template.md> <model|""> <effort|""> <task>', file=sys.stderr)
+        return 2
+    path, model, effort, task = sys.argv[1:]
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    front = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    if not front:
+        print(f"herdr-template-argv: {path}: no frontmatter", file=sys.stderr)
+        return 2
+    cmd = re.search(r"^command:\s*(.+)$", front.group(1), re.M)
+    if not cmd:
+        print(f"herdr-template-argv: {path}: no command line", file=sys.stderr)
+        return 2
+    raw = cmd.group(1).strip()
+    if raw[:1] in ("'", '"'):
+        print(f"herdr-template-argv: {path}: quoted command line is not supported", file=sys.stderr)
+        return 2
+    argv = shlex.split(raw)
+    for flag, value in (("--model", model), ("--effort", effort)):
+        if not value:
+            continue
+        # Normalise --flag=value to --flag value so the override replaces it.
+        for i, tok in enumerate(argv):
+            if tok.startswith(flag + "="):
+                argv[i:i + 1] = [flag, tok[len(flag) + 1:]]
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 >= len(argv):
+                print(f"herdr-template-argv: {path}: {flag} has no value", file=sys.stderr)
+                return 2
+            argv[i + 1] = value
+        else:
+            argv[1:1] = [flag, value]
+    body = text[front.end():]
+    if not body.endswith("\n"):
+        body += "\n"
+    # "--" ends option parsing: --disallowedTools takes many values and would
+    # otherwise swallow the prompt word by word as deny rules (seen 2026-11-13).
+    argv += ["--", body + task]
+    sys.stdout.write("\0".join(argv) + "\0")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

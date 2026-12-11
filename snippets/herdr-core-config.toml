@@ -1,0 +1,9 @@
+# Part of herdr-rex-setup (github.com/sergio-farfan/herdr-rex-setup).
+# Sergio Farfan, 2026-12-10. License: MIT, see LICENSE. A block to merge into your own config file.
+# hc wait / hc run check in after 100 s instead of 180 s, so a wait never
+# outlasts a Claude Code Bash call (120 s). A timeout is only a check-in.
+wait_timeout = 100
+
+# After a crash or reboot, a kept terminal comes back as a shell with the
+# lost program's last saved screen above it.
+restore_screen = true

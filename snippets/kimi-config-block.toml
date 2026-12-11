@@ -1,0 +1,8 @@
+# Part of herdr-rex-setup (github.com/sergio-farfan/herdr-rex-setup).
+# Sergio Farfan, 2026-12-10. License: MIT, see LICENSE. A block to merge into your own config file.
+# >>> herdr-osc7577: report the resume command to herdr-core
+[[hooks]]
+event = "SessionStart"
+command = "/Users/<user>/bin/herdr/osc7577/kimi-session-start.py"
+timeout = 10
+# <<< herdr-osc7577

@@ -1,0 +1,35 @@
+#!/bin/bash
+# ==============================================================================
+#  Title        : Send a follow-up to a talking Codex/OpenCode helper
+#  File         : herdr-followup
+#  Description  : Moves the helper's report.json aside (report.<time>.json) so
+#                 herdr-wait-all waits for the new one, then sends the follow-up
+#                 with hc send. Only for this session's own children.
+#  Author       : Sergio Farfan <sergio.farfan@gmail.com>
+#  Version      : 1.0.0
+#  Created      : 2026-11-24
+#  Updated      : 2026-11-24
+#  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
+#  Runtime      : bash  |  Python >= 3.9  |  hc (herdr-core)
+# ==============================================================================
+# Usage: herdr-followup <helper name or tN> "<text>"
+# Exit: 0 sent, 1 refused or failed, 2 usage.
+set -euo pipefail
+[ $# -eq 2 ] || { sed -n '/^# Usage:/,/^# Exit:/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[ -n "${HC_TERMINAL_ID:-}" ] || { echo "herdr-followup: HC_TERMINAL_ID is not set" >&2; exit 2; }
+T0="${TMPDIR:-/tmp}"; T0="${T0%/}"
+INFO=$(hc ls --json | python3 -I -c '
+import json, sys
+me, to = sys.argv[1], sys.argv[2]
+for t in json.load(sys.stdin)["terminals"]:
+    if (t["address"] == to or t.get("name") in (to, me + "-" + to)) and t.get("state") == "live":
+        if t.get("parent") != me:
+            print("ERR %s is not a child of %s" % (to, me)); sys.exit()
+        print("OK", t["address"], t.get("name") or "-"); sys.exit()
+print("ERR no live terminal named %s" % to)
+' "$HC_TERMINAL_ID" "$1")
+case "$INFO" in OK\ *) ;; *) echo "herdr-followup: ${INFO#ERR }" >&2; exit 1 ;; esac
+read -r _ ADDR NAME <<< "$INFO"
+D="$T0/herdr-helpers/$NAME"
+[ ! -f "$D/report.json" ] || mv "$D/report.json" "$D/report.$(date +%Y%m%d-%H%M%S).json"
+hc send -- "$ADDR" "$2"

@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "/Users/<user>/bin/herdr/osc7577/grok-session-start.py", "timeout": 10 } ] }
+    ]
+  }
+}

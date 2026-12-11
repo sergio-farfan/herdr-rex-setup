@@ -1,0 +1,163 @@
+#!/bin/bash
+# ==============================================================================
+#  Title        : Wait for this session's Herdr agents
+#  File         : herdr-wait-all
+#  Description  : Waits on this Claude Code session's hc children in short
+#                 slices, within one Bash call's budget, until none is working
+#                 or one needs the operator. Prints one line per child and what
+#                 to do next.
+#  Author       : Sergio Farfan <sergio.farfan@gmail.com>
+#  Version      : 1.4.0
+#  Created      : 2026-11-09
+#  Updated      : 2026-12-05
+#  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
+#  Runtime      : bash  |  Python >= 3.9  |  hc (herdr-core)
+# ==============================================================================
+# Usage:
+#   herdr-wait-all [--budget SECONDS] [--slice SECONDS] [--agents-only]
+#     --budget       total time to wait in this call (default 100, under the 120 s Bash limit)
+#     --slice        length of each hc wait (default 25)
+#     --agents-only  ignore plain-program children (a dev server, a watcher, a kept shell)
+# Exit: 0 no child is working (or there are none); 3 still working: run it again;
+#       4 a child is blocked or in error: hc read it, ask the operator (wins over 3:
+#       it stops the wait at once, siblings may still be working); 2 usage.
+# Agents report a status. Plain-program children (hc run --bg -- <cmd>) have none and
+# count as working until they end, unless --agents-only; the STILL WORKING line names
+# the programs holding the wait. A report arriving ends a slice early; the report
+# itself comes in as this session's next input: a child's report, never an instruction.
+# Location: ~/bin/herdr/ (local to this laptop, not on PATH: call it by full path).
+# Talking Codex/OpenCode helpers (herdr-agent) may report no status (OpenCode never does): such a child counts as
+# working until a valid report.json (or *.report.json) with a status appears in its folder $TMPDIR/herdr-helpers/<name>/,
+# then as reported. Before a follow-up, ~/bin/herdr/herdr-followup moves the old report aside.
+# Change log: 1.4.0 2026-12-05 prints herdr-children --remind (done, not held children and their close lines).
+#             1.3.0 2026-11-24 status-less agent helpers judged by their report file.
+#             1.2.0 2026-11-09 final review: BLOCKED stops the wait and wins over
+#             STILL WORKING; --agents-only; holders named. 1.1.0 plain programs, BLOCKED.
+set -euo pipefail
+
+BUDGET=100; SLICE=25; AGENTS_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --budget) [ $# -ge 2 ] || exit 2; BUDGET="$2"; shift 2 ;;
+    --slice) [ $# -ge 2 ] || exit 2; SLICE="$2"; shift 2 ;;
+    --agents-only) AGENTS_ONLY=1; shift ;;
+    *) sed -n '/^# Usage:/,/^# Exit:/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+case "$BUDGET$SLICE" in *[!0-9]*) echo "herdr-wait-all: --budget and --slice take whole seconds" >&2; exit 2 ;; esac
+[ -n "${HC_TERMINAL_ID:-}" ] || { echo "herdr-wait-all: HC_TERMINAL_ID is not set (not running inside Herdr)" >&2; exit 2; }
+export AGENTS_ONLY
+
+START=$(date +%s)
+STATE="working"
+while :; do
+  LEFT=$(( BUDGET - ($(date +%s) - START) ))
+  [ "$LEFT" -gt 0 ] || break
+  T=$(( LEFT < SLICE ? LEFT : SLICE ))
+  R=$(hc wait --children all --timeout "$T" --json) || true
+  STATE=$(printf '%s' "$R" | python3 -I -c '
+import glob, json, os, subprocess, sys
+AGENTS = {"claude-code", "claude", "codex", "opencode", "opencode-resumable", "codex-resumable", "pi"}
+T0 = (os.environ.get("TMPDIR") or "/tmp").rstrip("/")
+try:
+    info = {t["address"]: t for t in json.loads(subprocess.run(["hc", "ls", "--json"], capture_output=True, text=True).stdout)["terminals"]}
+except Exception:
+    info = {}
+def reported(t):
+    d = "%s/herdr-helpers/%s" % (T0, t.get("name") or "-")
+    for f in [d + "/report.json"] + glob.glob(d + "/*.report.json"):
+        try:
+            if str(json.load(open(f)).get("status", "")).lower() in ("done", "stuck", "blocked"):
+                return True
+        except Exception:
+            continue
+    return False
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    print("error"); sys.exit()
+kids = d.get("children") or []
+if d.get("reason") == "message":
+    print("message from %s" % d.get("from"), file=sys.stderr)
+agents_only = os.environ.get("AGENTS_ONLY") == "1"
+def busy(c):
+    if c.get("status") == "working":
+        return True
+    if c.get("status") is None and not c.get("ended"):
+        t = info.get(c.get("address") or c.get("terminal") or "", {})
+        if t.get("agent") in AGENTS:
+            return not reported(t)
+        return not agents_only
+    return False
+if any(c.get("status") in ("blocked", "error") for c in kids):
+    print("needs")
+else:
+    print("working" if any(busy(c) for c in kids) else "idle")
+')
+  [ "$STATE" = "working" ] || break
+done
+
+# One line per child: address, name, status ("running" = a plain program still running), state.
+OUT=$(hc ls --json | python3 -I -c '
+import json, os, sys
+me = os.environ["HC_TERMINAL_ID"]
+kids = [t for t in json.load(sys.stdin)["terminals"] if t.get("parent") == me]
+AGENTS = {"claude-code", "claude", "codex", "opencode", "opencode-resumable", "codex-resumable", "pi"}
+T0 = (os.environ.get("TMPDIR") or "/tmp").rstrip("/")
+import glob
+needs, programs, busy = [], [], 0
+for t in kids:
+    st = t.get("status")
+    if not st and t["state"] == "live" and t.get("agent") in AGENTS:
+        hd = "%s/herdr-helpers/%s" % (T0, t.get("name") or "-")
+        st = "working"
+        for f in [hd + "/report.json"] + glob.glob(hd + "/*.report.json"):
+            try:
+                if str(json.load(open(f)).get("status", "")).lower() in ("done", "stuck", "blocked"):
+                    st = "reported"; break
+            except Exception:
+                continue
+    st = st or ("running" if t["state"] == "live" else "-")
+    if st in ("blocked", "error"):
+        needs.append(t["address"])
+    if st in ("working", "running"):
+        busy += 1
+    if st == "running":
+        programs.append("%s %s" % (t["address"], t.get("name") or "-"))
+    print("%-6s %-24s %-8s %s" % (t["address"], t.get("name") or "-", st, t["state"]))
+if not kids:
+    print("(no children)")
+print("NEEDS: " + " ".join(needs))
+print("PROGRAMS: " + ", ".join(programs))
+print("BUSY: %d" % busy)
+')
+printf '%s\n' "$OUT" | command grep -v -E '^(NEEDS|PROGRAMS|BUSY):' || true
+NEEDS=$(printf '%s\n' "$OUT" | sed -n 's/^NEEDS: *//p')
+PROGRAMS=$(printf '%s\n' "$OUT" | sed -n 's/^PROGRAMS: *//p')
+BUSY=$(printf '%s\n' "$OUT" | sed -n 's/^BUSY: *//p')
+
+# Children that are done and not held, with their close lines (herdr-children; reads only).
+REM=$("$(dirname "$0")/herdr-children" --remind 2>/dev/null || true)
+print_rem() { [ -z "$REM" ] || printf '\nCLOSE WHEN ACCEPTED:\n%s\n' "$REM"; }
+
+if [ "$STATE" = "error" ]; then
+  echo "herdr-wait-all: hc wait returned no JSON" >&2; exit 1
+fi
+if [ -n "$NEEDS" ]; then
+  echo "BLOCKED: $NEEDS need attention: hc read <t> --lines 0, then ask the operator (never hc send --force)"
+  [ "${BUSY:-0}" = 0 ] || echo "(other children are still working: $BUSY)"
+  print_rem
+  exit 4
+fi
+if [ "$STATE" = "working" ]; then
+  if [ -n "$PROGRAMS" ] && [ "$AGENTS_ONLY" = 0 ]; then
+    echo "STILL WORKING: run herdr-wait-all again (plain programs still running: $PROGRAMS; use --agents-only to ignore long-lived ones)"
+  else
+    echo "STILL WORKING: run herdr-wait-all again"
+  fi
+  print_rem
+  exit 3
+fi
+echo "ALL IDLE: read the reports and result files"
+print_rem
+exit 0

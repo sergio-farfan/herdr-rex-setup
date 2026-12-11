@@ -1,0 +1,8 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "/bin/sh -c 'rex __internal session-start --agent codex 2>/dev/null || true'", "timeout": 5, "statusMessage": "Loading Rex terminal context" } ] },
+      { "hooks": [ { "type": "command", "command": "/Users/<user>/bin/herdr/osc7577/codex-session-start.py", "timeout": 5, "statusMessage": "Reporting resume command to Herdr" } ] }
+    ]
+  }
+}

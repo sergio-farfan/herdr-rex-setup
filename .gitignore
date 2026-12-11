@@ -1,0 +1,4 @@
+# herdr-rex-setup: files git ignores
+.DS_Store
+__pycache__/
+*.pyc

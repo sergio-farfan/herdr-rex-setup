@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# ==============================================================================
+#  Title        : This session's Herdr children: which to close
+#  File         : herdr-children
+#  Description  : Lists the hc children of this terminal ($HC_TERMINAL_ID) that
+#                 are done (idle after their task) and not held, with how long
+#                 they have been done (hc's own status_ms) and the close lines.
+#                 Reads only; never kills anything.
+#  Author       : Sergio Farfan <sergio.farfan@gmail.com>
+#  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
+#  Version      : 1.0.1 (review r1: deadline, errors, reported flag)
+#  Created      : 2026-12-05
+#  Runtime      : Python >= 3.9  |  hc (herdr-core)
+# ==============================================================================
+# Usage: herdr-children [--remind] [--json] [--parent tN]
+#   (default)  one line per live child: address, name, status, minutes in that status, hold reason
+#   --remind   print a reminder only when a child is done and not held (empty output otherwise)
+#   --json     the same data as JSON
+# Hold a child kept on purpose (another review round):  hc label <t> herdr.hold="<reason>"
+# Release the hold:                                      hc label <t> herdr.hold=
+# HERDR_HC names the hc command (tests use a stub).
+import json, os, subprocess, sys, time
+
+HC = os.environ.get("HERDR_HC", "hc")
+DONE = {"done", "idle"}
+
+
+DEADLINE = time.time() + 20  # whole run, so a caller's 30 s hook timeout is never reached
+
+
+def hc_json(*args):
+    left = DEADLINE - time.time()
+    if left <= 0:
+        return None
+    try:
+        r = subprocess.run([HC, *args, "--json"], capture_output=True, text=True, timeout=min(10, left))
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def children(parent):
+    ls = hc_json("ls") or {}
+    out = []
+    for t in ls.get("terminals", []):
+        if t.get("parent") != parent or t.get("state") != "live":
+            continue
+        g = hc_json("get", t["address"]) or {}
+        st = g.get("status") or {}
+        state = st.get("state") if isinstance(st, dict) else st
+        since = g.get("status_ms")
+        mins = int((time.time() * 1000 - since) / 60000) if since else None
+        out.append({"address": t["address"], "name": t.get("name") or "-", "status": state or "-",
+                    "minutes": mins, "status_ms": since, "reported": bool(g.get("reported")),
+                    "hold": (g.get("labels") or {}).get("herdr.hold") or ""})
+    return out
+
+
+def closable(kids):
+    # done or idle after it has reported at least once (a helper that has not started is not listed)
+    return [k for k in kids if k["status"] in DONE and k["reported"] and not k["hold"]]
+
+
+def reminder(kids):
+    c = closable(kids)
+    if not c:
+        return ""
+    lines = ["Children of this session (%s) that are done and not held:" % PARENT]
+    for k in c:
+        age = "" if k["minutes"] is None else ", done for %d min" % k["minutes"]
+        lines.append("- %s %s%s" % (k["address"], k["name"], age))
+    lines.append("Once their reports are accepted, close them: " +
+                 "; ".join("hc kill %s; hc rm %s" % (k["address"], k["address"]) for k in c) + ".")
+    lines.append('A child kept on purpose (another review round) is held instead: hc label <t> herdr.hold="<reason>".')
+    held = [k for k in kids if k["hold"]]
+    if held:
+        lines.append("Held: " + ", ".join("%s (%s)" % (k["address"], k["hold"]) for k in held) + ".")
+    return "\n".join(lines)
+
+
+args = sys.argv[1:]
+PARENT = os.environ.get("HC_TERMINAL_ID", "")
+if "--parent" in args:
+    PARENT = args[args.index("--parent") + 1]
+if not PARENT:
+    sys.exit("herdr-children: HC_TERMINAL_ID is not set (not running inside Herdr)")
+kids = children(PARENT)
+if "--json" in args:
+    print(json.dumps({"parent": PARENT, "children": kids, "closable": [k["address"] for k in closable(kids)],
+                      "reminder": reminder(kids)}))
+elif "--remind" in args:
+    r = reminder(kids)
+    if r:
+        print(r)
+else:
+    for k in kids:
+        print("%-6s %-26s %-8s %5s min  %s" % (k["address"], k["name"], k["status"],
+                                              "-" if k["minutes"] is None else k["minutes"], k["hold"]))
+    if not kids:
+        print("(no live children)")
