@@ -7,7 +7,7 @@
 #                 code changes; git, agent, subagents; then the daily quote.
 #  Author       : Sergio Farfan <sergio.farfan@gmail.com>
 #  Created      : 2026-03-17
-#  Updated      : 2026-12-10
+#  Updated      : 2026-12-27
 #  License      : MIT, Copyright (c) 2026 Sergio Farfan <sergio.farfan@gmail.com>
 #  Runtime      : bash 3.2+  |  jq  |  git
 # ==============================================================================
@@ -143,6 +143,15 @@ else
     S_HOST="${BLUE}${REPLY}${RESET}"
 fi
 
+# ── Caches ─────────────────────────────────────────────────────
+# Where security software checks every program start, one costs 25-50 ms, and this script
+# runs in every open session. So whatever changes slowly is kept in a file and read back
+# with builtins.
+TMP_BASE="${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}"; TMP_BASE="${TMP_BASE%/}"
+CACHE_DIR="$TMP_BASE/claude-statusline-cache"
+GIT_MAX_AGE=15; HC_MAX_AGE=60; ULTRA_MAX_AGE=30; SETTINGS_MAX_AGE=600
+[ -d "$CACHE_DIR" ] || mkdir -p "$CACHE_DIR" 2>/dev/null
+
 # Model id as modelSettings keys it: no [1m] suffix, no -YYYYMMDD date suffix
 MID_NORM=${MODEL_ID%\[1m\]}
 [[ $MID_NORM =~ ^(.+)-[0-9]{8}$ ]] && MID_NORM=${BASH_REMATCH[1]}
@@ -181,7 +190,27 @@ for SF in "$HOME/.claude/settings.json" \
     SF_VARS="${SF_VARS:+$SF_VARS,}\$s$SF_N"
     SF_N=$((SF_N + 1))
 done
-[ "$SF_N" -gt 0 ] && eval "$(jq -rn --arg raw "$MODEL_ID" --arg mid "$MID_NORM" "${SF_ARGS[@]}" "[${SF_VARS}] | $SETTINGS_JQ" 2>/dev/null)"
+# Parsed again when a settings file is not older than the cache (same second counts as
+# changed), when the set of files differs, or after SETTINGS_MAX_AGE (a restored backup
+# keeps its old date). Replaced by mv: another session may be reading it.
+SET_KEY="${PROJECT_DIR}|${MODEL_ID}"; SET_KEY=${SET_KEY//\%/%25}; SET_KEY=${SET_KEY//\//%2F}
+SET_CACHE="${CACHE_DIR}/settings-${SET_KEY}"; SET_FRESH=false
+if [ "${#SET_KEY}" -le 200 ] && [ -f "$SET_CACHE" ]; then
+    SC_TS=""; SC_N=""
+    . "$SET_CACHE"
+    case "$SC_TS" in ''|*[!0-9]*) ;; *) [ $((NOW_EPOCH - 10#$SC_TS)) -le "$SETTINGS_MAX_AGE" ] && [ "$SC_N" = "$SF_N" ] && SET_FRESH=true ;; esac
+    for ((i = 1; i < ${#SF_ARGS[@]}; i += 3)); do
+        [ "$SET_CACHE" -nt "${SF_ARGS[i + 1]}" ] || SET_FRESH=false
+    done
+fi
+if [ "$SF_N" -gt 0 ] && [ "$SET_FRESH" = false ]; then
+    ADVISOR=""; ULTRA_BASE=""; ACW_SET=""; AC_OFF=""
+    SET_NEW=$(jq -rn --arg raw "$MODEL_ID" --arg mid "$MID_NORM" "${SF_ARGS[@]}" "[${SF_VARS}] | $SETTINGS_JQ" 2>/dev/null)
+    eval "$SET_NEW"
+    [ -n "$SET_NEW" ] && [ "${#SET_KEY}" -le 200 ] \
+        && printf '%s\nSC_TS=%s\nSC_N=%s\n' "$SET_NEW" "$NOW_EPOCH" "$SF_N" > "${SET_CACHE}.$$" 2>/dev/null \
+        && mv -f "${SET_CACHE}.$$" "$SET_CACHE" 2>/dev/null
+fi
 
 # ── Advisor marker: the CONFIGURED advisor, next to the model ──
 # The status line JSON has no advisor field, so this reflects advisorModel, not
@@ -226,7 +255,17 @@ if [ "$EFFORT" = "xhigh" ]; then
     # same precedence). Only JSON true counts.
     ULTRA=false
     case "$ULTRA_BASE" in true) ULTRA=true ;; esac
-    if [ -f "$TRANSCRIPT" ]; then
+    # The search reads the whole transcript, so its answer is kept for ULTRA_MAX_AGE
+    UL_CACHE="${CACHE_DIR}/ultra-${SESSION_ID//[!A-Za-z0-9_.-]/_}"; UL_FRESH=false
+    if [ -n "$SESSION_ID" ] && [ -f "$UL_CACHE" ]; then
+        UL_TS=""; UL_STATE=""
+        IFS='|' read -r UL_TS UL_STATE < "$UL_CACHE"
+        case "$UL_TS|$UL_STATE" in
+            *[!0-9]*\|*|\|*) ;;
+            *\|true|*\|false) [ $((NOW_EPOCH - 10#$UL_TS)) -le "$ULTRA_MAX_AGE" ] && { UL_FRESH=true; ULTRA=$UL_STATE; } ;;
+        esac
+    fi
+    if [ "$UL_FRESH" = false ] && [ -f "$TRANSCRIPT" ]; then
         MARK_SET='"content":"<local-command-stdout>Set effort level to '
         MARK_ATT='"attachment":[{]"type":"ultra_effort_'
         # Last two candidate records, each parsed on its own; the last valid one wins
@@ -266,6 +305,7 @@ if [ "$EFFORT" = "xhigh" ]; then
             fi
         fi
     fi
+    [ "$UL_FRESH" = false ] && [ -n "$SESSION_ID" ] && echo "${NOW_EPOCH}|${ULTRA}" > "$UL_CACHE" 2>/dev/null
     [ "$ULTRA" = true ] && EFFORT="ultracode"
 fi
 if [ -n "$EFFORT" ]; then
@@ -399,14 +439,24 @@ S_CLOCK="${UTC_NOW} ${DIM}UTC${RESET}"
 # ── Git branch + status (cached 5s, per-repo) ──────────────────
 # Under $TMPDIR (macOS per-user temp dir, global scratch rule 2026-11-21), not /tmp;
 # falls back to getconf DARWIN_USER_TEMP_DIR (the same folder) if TMPDIR is unset
-TMP_BASE="${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}"; TMP_BASE="${TMP_BASE%/}"
-CACHE_DIR="$TMP_BASE/claude-statusline-cache"
-CACHE_MAX_AGE=5
-[ -d "$CACHE_DIR" ] || mkdir -p "$CACHE_DIR" 2>/dev/null
 
-if GIT_PATHS=$(git rev-parse --git-dir --show-toplevel 2>/dev/null); then
-    GIT_DIR=${GIT_PATHS%%$'\n'*}
-    GIT_TOPLEVEL=${GIT_PATHS#*$'\n'}
+# find_repo: GIT_DIR and GIT_TOPLEVEL of the current folder, by looking for .git upwards.
+# A worktree's .git is a file, "gitdir: <path>".
+find_repo() {
+    local d g
+    cd -P . 2>/dev/null; d=$PWD
+    while [ -n "$d" ]; do
+        if [ -d "$d/.git" ]; then GIT_DIR="$d/.git"; GIT_TOPLEVEL=$d; return 0
+        elif [ -f "$d/.git" ]; then
+            IFS= read -r g < "$d/.git"; g=${g#gitdir: }
+            case "$g" in /*) ;; *) g="$d/$g" ;; esac
+            GIT_DIR=$g; GIT_TOPLEVEL=$d; return 0
+        fi
+        d=${d%/*}
+    done
+    return 1
+}
+if find_repo; then
     # Path as the key, encoded injectively (% first, then /): no shasum (a Perl script) per run
     CACHE_KEY=${GIT_TOPLEVEL//\%/%25}
     CACHE_KEY=${CACHE_KEY//\//%2F}
@@ -423,7 +473,7 @@ if GIT_PATHS=$(git rev-parse --git-dir --show-toplevel 2>/dev/null); then
         IFS='|' read -r C_TS BRANCH STAGED MODIFIED UNTRACKED STASHES AHEAD BEHIND OP < "$CACHE_FILE"
         case "$C_TS" in
             ''|*[!0-9]*) ;;
-            *) [ $((NOW_EPOCH - 10#$C_TS)) -le "$CACHE_MAX_AGE" ] && cache_stale=false ;;
+            *) [ $((NOW_EPOCH - 10#$C_TS)) -le "$GIT_MAX_AGE" ] && cache_stale=false ;;
         esac
     fi
 
@@ -539,7 +589,7 @@ if [ -n "$HC_TERMINAL_ID" ]; then
         IFS='|' read -r HC_TS HC_KIDS < "$HC_CACHE"
         case "$HC_TS" in
             ''|*[!0-9]*) HC_KIDS="" ;;
-            *) [ $((NOW_EPOCH - 10#$HC_TS)) -le "$CACHE_MAX_AGE" ] && HC_FRESH=true ;;
+            *) [ $((NOW_EPOCH - 10#$HC_TS)) -le "$HC_MAX_AGE" ] && HC_FRESH=true ;;
         esac
     fi
     if [ "$HC_FRESH" != true ]; then
@@ -584,8 +634,13 @@ QUOTE_MAX_ROWS=3      # quote plus reference usually fits 1-2 rows at 80 columns
 QPOOL="$HOME/.claude/statusline-ikeda-quotes.tsv"
 if [ ! -e "$HOME/.claude/statusline.noquote" ] && [ -s "$QPOOL" ]; then
     Q_TEXT=""; Q_SRC=""
-    Q_LINE=$(awk -v h=$((NOW_EPOCH / 3600)) 'NR==FNR{n++;next} FNR==(h*7919)%n+1{print;exit}' "$QPOOL" "$QPOOL" 2>/dev/null)
-    IFS=$'\t' read -r Q_TEXT Q_SRC _ <<< "$Q_LINE"
+    Q_HOUR=$((NOW_EPOCH / 3600)); Q_CACHE="${CACHE_DIR}/quote"; Q_AT=""
+    [ -f "$Q_CACHE" ] && [ "$Q_CACHE" -nt "$QPOOL" ] && IFS=$'\t' read -r Q_AT Q_TEXT Q_SRC _ < "$Q_CACHE"
+    if [ "$Q_AT" != "$Q_HOUR" ]; then
+        Q_LINE=$(awk -v h="$Q_HOUR" 'NR==FNR{n++;next} FNR==(h*7919)%n+1{print;exit}' "$QPOOL" "$QPOOL" 2>/dev/null)
+        IFS=$'\t' read -r Q_TEXT Q_SRC _ <<< "$Q_LINE"
+        [ -n "$Q_TEXT" ] && printf '%s\t%s\n' "$Q_HOUR" "$Q_LINE" > "$Q_CACHE" 2>/dev/null
+    fi
     if [ -n "$Q_TEXT" ]; then
         Q_TEXT="“${Q_TEXT}”"
         # qcols WORD: columns, typographic punctuation 1, other non-ASCII 2 (as trunc)
